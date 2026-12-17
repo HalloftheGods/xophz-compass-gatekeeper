@@ -84,7 +84,7 @@ class Gatekeeper_REST extends Xophz_Compass_REST_Controller {
 					'permission_callback' => array( $this, 'permissions_public' ),
 					'args'                => array(
 						'key' => array(
-							'required'          => true,
+							'required'          => false,
 							'type'              => 'string',
 							'sanitize_callback' => 'sanitize_text_field',
 						),
@@ -93,7 +93,27 @@ class Gatekeeper_REST extends Xophz_Compass_REST_Controller {
 							'type'              => 'string',
 							'sanitize_callback' => 'sanitize_text_field',
 						),
+						'app' => array(
+							'required'          => false,
+							'type'              => 'string',
+							'sanitize_callback' => 'sanitize_key',
+						),
 					),
+				),
+			)
+		);
+
+		// External License Sync (Stripe webhook mirror from Cloudflare suite apps)
+		register_rest_route(
+			$this->namespace,
+			'/licenses/sync',
+			array(
+				array(
+					'methods'             => WP_REST_Server::CREATABLE,
+					'callback'            => array( $this, 'sync_license' ),
+					'permission_callback' => function_exists( 'gatekeeper_guard' )
+						? gatekeeper_guard( 'licenses:write', array( $this, 'permissions_admin' ) )
+						: array( $this, 'permissions_admin' ),
 				),
 			)
 		);
@@ -260,8 +280,9 @@ class Gatekeeper_REST extends Xophz_Compass_REST_Controller {
 	public function validate_license( WP_REST_Request $request ): WP_REST_Response {
 		$key_or_user = (string) ( $request->get_param( 'key' ) ?: $request->get_param( 'licenseKey' ) ?: '' );
 		$device_id   = (string) ( $request->get_param( 'deviceId' ) ?: '' );
+		$app         = $request->get_param( 'app' ) ? (string) $request->get_param( 'app' ) : null;
 
-		$result = Gatekeeper_Licenses::validate( $key_or_user, $device_id );
+		$result = Gatekeeper_Licenses::validate( $key_or_user, $device_id, $app );
 
 		if ( ! $result['valid'] ) {
 			return new WP_REST_Response(
@@ -277,11 +298,37 @@ class Gatekeeper_REST extends Xophz_Compass_REST_Controller {
 			array(
 				'valid'        => true,
 				'tier'         => $result['tier'] ?? 'standard',
+				'app'          => $result['app'] ?? 'all',
 				'is_sponsor'   => $result['is_sponsor'] ?? false,
 				'github_user'  => $result['github_user'] ?? null,
 				'nag_silenced' => true,
 				'device_count' => $result['device_count'] ?? 1,
 				'max_devices'  => $result['max_devices'] ?? 3,
+			)
+		);
+	}
+
+	/**
+	 * Sync an externally minted license key from a suite app Stripe webhook.
+	 */
+	public function sync_license( WP_REST_Request $request ): WP_REST_Response {
+		$license_key       = (string) ( $request->get_param( 'licenseKey' ) ?: $request->get_param( 'key' ) ?: '' );
+		$app               = (string) ( $request->get_param( 'app' ) ?: 'all' );
+		$tier              = (string) ( $request->get_param( 'tier' ) ?: 'pro' );
+		$email             = $request->get_param( 'email' ) ? (string) $request->get_param( 'email' ) : null;
+		$stripe_session_id = $request->get_param( 'stripeSessionId' ) ? (string) $request->get_param( 'stripeSessionId' ) : null;
+		$max_devices       = $request->get_param( 'max_devices' ) !== null ? (int) $request->get_param( 'max_devices' ) : 0;
+
+		if ( trim( $license_key ) === '' ) {
+			return new WP_REST_Response( array( 'success' => false, 'message' => 'licenseKey is required.' ), 400 );
+		}
+
+		$record = Gatekeeper_Licenses::sync_external_license( $license_key, $app, $tier, $email, $stripe_session_id, $max_devices );
+
+		return rest_ensure_response(
+			array(
+				'success' => true,
+				'license' => $record,
 			)
 		);
 	}
@@ -337,8 +384,9 @@ class Gatekeeper_REST extends Xophz_Compass_REST_Controller {
 		$github_user = $request->get_param( 'github_user' ) ? (string) $request->get_param( 'github_user' ) : null;
 		$email       = $request->get_param( 'email' ) ? (string) $request->get_param( 'email' ) : null;
 		$max_devices = $request->get_param( 'max_devices' ) !== null ? (int) $request->get_param( 'max_devices' ) : 3;
+		$app         = (string) ( $request->get_param( 'app' ) ?: 'all' );
 
-		$record = Gatekeeper_Licenses::mint_license( $tier, $github_user, $email, $max_devices );
+		$record = Gatekeeper_Licenses::mint_license( $tier, $github_user, $email, $max_devices, $app );
 
 		return rest_ensure_response(
 			array(

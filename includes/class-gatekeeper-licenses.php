@@ -43,13 +43,15 @@ class Gatekeeper_Licenses {
 	 * @param int         $max_devices Maximum authorized devices (0 for unlimited).
 	 * @return array
 	 */
-	public static function mint_license( string $tier, ?string $github_user = null, ?string $email = null, int $max_devices = 3 ): array {
+	public static function mint_license( string $tier, ?string $github_user = null, ?string $email = null, int $max_devices = 3, string $app = 'all' ): array {
 		$prefix = 'CX-';
 		if ( $tier === 'solo_sponsor' || $tier === 'sponsor' ) {
 			$prefix = 'CX-SP-';
 		} elseif ( $tier === 'team_power_puff' || $tier === 'vip_bundle' ) {
 			$prefix = 'CX-VIP-';
 			$max_devices = 0; // Unlimited for team
+		} elseif ( $app !== 'all' && $app !== 'chemical-x' ) {
+			$prefix = 'RO-' . strtoupper( substr( preg_replace( '/[^a-zA-Z0-9]/', '', $app ), 0, 3 ) ) . '-';
 		} else {
 			$prefix = 'CX-ST-';
 		}
@@ -68,6 +70,7 @@ class Gatekeeper_Licenses {
 
 		$record = array(
 			'license_key'  => $license_key,
+			'app'          => sanitize_key( $app ?: 'all' ),
 			'tier'         => sanitize_key( $tier ),
 			'github_user'  => $github_user ? sanitize_text_field( $github_user ) : null,
 			'email'        => $email ? sanitize_email( $email ) : null,
@@ -86,13 +89,50 @@ class Gatekeeper_Licenses {
 	}
 
 	/**
+	 * Register or update an externally minted license key (e.g. from Stripe webhook on a Cloudflare suite app).
+	 */
+	public static function sync_external_license(
+		string $license_key,
+		string $app = 'all',
+		string $tier = 'pro',
+		?string $email = null,
+		?string $stripe_session_id = null,
+		int $max_devices = 0
+	): array {
+		$upper = strtoupper( trim( sanitize_text_field( $license_key ) ) );
+		$all   = self::get_all_licenses();
+		$now   = current_time( 'mysql' );
+
+		$existing = $all[ $upper ] ?? null;
+		$record   = array(
+			'license_key'       => $upper,
+			'app'               => sanitize_key( $app ?: 'all' ),
+			'tier'              => sanitize_key( $tier ?: 'pro' ),
+			'github_user'       => $existing['github_user'] ?? null,
+			'email'             => $email ? sanitize_email( $email ) : ( $existing['email'] ?? null ),
+			'stripe_session_id' => $stripe_session_id ? sanitize_text_field( $stripe_session_id ) : ( $existing['stripe_session_id'] ?? null ),
+			'max_devices'       => $max_devices,
+			'devices'           => is_array( $existing['devices'] ?? null ) ? $existing['devices'] : array(),
+			'status'            => $existing['status'] ?? 'active',
+			'created_at'        => $existing['created_at'] ?? $now,
+			'last_used_at'      => $existing['last_used_at'] ?? null,
+		);
+
+		$all[ $upper ] = $record;
+		update_option( self::OPTION_LICENSES, $all, false );
+
+		return $record;
+	}
+
+	/**
 	 * Validate a license key or GitHub sponsor handle.
 	 *
 	 * @param string      $key_or_user License key string or GitHub handle.
 	 * @param string|null $device_id   Device identifier signature.
-	 * @return array{valid: bool, tier?: string, is_sponsor?: bool, github_user?: string, error?: string, max_devices?: int, device_count?: int}
+	 * @param string|null $app         Optional target app slug.
+	 * @return array{valid: bool, tier?: string, app?: string, is_sponsor?: bool, github_user?: string, error?: string, max_devices?: int, device_count?: int}
 	 */
-	public static function validate( string $key_or_user, ?string $device_id = null ): array {
+	public static function validate( string $key_or_user, ?string $device_id = null, ?string $app = null ): array {
 		$raw = trim( $key_or_user );
 		if ( empty( $raw ) ) {
 			return array( 'valid' => false, 'error' => 'License key or GitHub username is required.' );
@@ -140,6 +180,12 @@ class Gatekeeper_Licenses {
 			return array( 'valid' => false, 'error' => 'License key has been suspended or revoked.' );
 		}
 
+		$record_app = sanitize_key( (string) ( $record['app'] ?? 'all' ) );
+		$target_app = $app ? sanitize_key( $app ) : '';
+		if ( $target_app && $record_app && $record_app !== 'all' && $record_app !== $target_app ) {
+			return array( 'valid' => false, 'error' => 'License key is not valid for this application.' );
+		}
+
 		// Check device limits
 		$devices = (array) ( $record['devices'] ?? array() );
 		if ( $device_id && ! in_array( $device_id, $devices, true ) ) {
@@ -160,6 +206,7 @@ class Gatekeeper_Licenses {
 		return array(
 			'valid'        => true,
 			'tier'         => $record['tier'],
+			'app'          => $record_app ?: 'all',
 			'is_sponsor'   => strpos( $upper, 'CX-SP-' ) === 0,
 			'github_user'  => $record['github_user'],
 			'nag_silenced' => true,
